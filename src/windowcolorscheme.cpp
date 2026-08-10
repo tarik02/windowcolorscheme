@@ -89,14 +89,17 @@ Plugin::Plugin()
         scheduleCompositorFrame();
     });
 
-    m_scene = workspaceScene();
-    if (!m_scene) {
-        qCWarning(WINDOWCOLORSCHEME) << "no workspace scene; surface sampling is disabled";
-        return;
+    auto *compositor = KWin::Compositor::self();
+    if (compositor) {
+        connect(compositor, &KWin::Compositor::aboutToToggleCompositing,
+                this, &Plugin::detachScene);
+        connect(compositor, &KWin::Compositor::compositingToggled, this, [this](bool active) {
+            if (active) {
+                attachScene();
+            }
+        });
     }
 
-    connect(m_scene, &KWin::WorkspaceScene::preFrameRender,
-            this, &Plugin::processCompositorFrame);
     auto *workspace = KWin::workspace();
     connect(workspace, &KWin::Workspace::windowAdded,
             this, &Plugin::trackWindow);
@@ -123,6 +126,11 @@ Plugin::Plugin()
         activateWindow(workspace->activeWindow());
     });
 
+    attachScene();
+    if (!m_scene) {
+        qCDebug(WINDOWCOLORSCHEME) << "waiting for the workspace scene";
+    }
+
     qCDebug(WINDOWCOLORSCHEME) << "loaded with strip" << m_sampleWidth << "x" << m_sampleHeight
                               << "active/background/global intervals" << m_minimumInterval
                               << m_backgroundMinimumInterval << m_globalMinimumInterval << "ms";
@@ -143,6 +151,34 @@ Plugin::~Plugin()
     QFile::remove(paletteLinkPath());
 
     releaseGlResources();
+}
+
+void Plugin::attachScene()
+{
+    KWin::WorkspaceScene *scene = workspaceScene();
+    if (!scene || scene == m_scene) {
+        return;
+    }
+
+    m_scene = scene;
+    connect(m_scene, &KWin::WorkspaceScene::preFrameRender,
+            this, &Plugin::processCompositorFrame);
+    armScheduler();
+    qCDebug(WINDOWCOLORSCHEME) << "attached to the workspace scene";
+}
+
+void Plugin::detachScene()
+{
+    if (!m_scene) {
+        return;
+    }
+
+    m_schedulerTimer.stop();
+    disconnect(m_scene, &KWin::WorkspaceScene::preFrameRender,
+               this, &Plugin::processCompositorFrame);
+    releaseGlResources();
+    m_readbackWindow = nullptr;
+    m_scene = nullptr;
 }
 
 bool Plugin::eligible(KWin::Window *window) const
@@ -402,7 +438,8 @@ KWin::Window *Plugin::nextWindow(qint64 now) const
 
 void Plugin::armScheduler()
 {
-    if (m_readbackFence) {
+    if (!m_scene || m_readbackFence) {
+        m_schedulerTimer.stop();
         return;
     }
 
@@ -420,6 +457,11 @@ void Plugin::armScheduler()
 
 void Plugin::scheduleCompositorFrame()
 {
+    if (!m_scene) {
+        m_schedulerTimer.stop();
+        return;
+    }
+
     KWin::Window *window = m_readbackWindow ? m_readbackWindow.data() : nextWindow(m_clock.elapsed());
     if (window && window->windowItem()) {
         window->windowItem()->scheduleFrame();

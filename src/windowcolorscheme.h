@@ -43,6 +43,8 @@ private:
         bool dirty = false;
     };
 
+    void attachScene();
+    void detachScene();
     void trackWindow(KWin::Window *window);
     void trackSurface(const QUuid &windowId, KWin::SurfaceItem *surface);
     void forgetWindow(const QUuid &id);
