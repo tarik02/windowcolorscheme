@@ -1,0 +1,54 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: locked
+            nixpkgs: ""
+          # KWin 6.6.6, the oldest supported compositor ABI.
+          - name: kwin-6.6.6
+            nixpkgs: github:NixOS/nixpkgs/ee48b147c18c7de1e6ec97dc74792be42724bed1
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@630ae543ea3a38a9a4166f03376c02c50f408342 # v31.11.0
+
+      - name: Check flake
+        if: matrix.nixpkgs == ''
+        run: nix flake check --print-build-logs
+
+      - name: Build and test
+        env:
+          NIXPKGS_OVERRIDE: ${{ matrix.nixpkgs }}
+        shell: bash
+        run: |
+          args=()
+          if [[ -n "$NIXPKGS_OVERRIDE" ]]; then
+            args+=(
+              --no-write-lock-file
+              --override-input nixpkgs "$NIXPKGS_OVERRIDE"
+            )
+          fi
+          nix build "${args[@]}" --print-build-logs

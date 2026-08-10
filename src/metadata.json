@@ -1,0 +1,8 @@
+{
+  "KPlugin": {
+    "Description": "Derive each server-side titlebar color from the client pixels directly beneath it",
+    "EnabledByDefault": true,
+    "License": "MIT",
+    "Name": "Window Color Scheme"
+  }
+}
