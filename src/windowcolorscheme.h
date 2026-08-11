@@ -49,6 +49,7 @@ private:
     void trackSurface(const QUuid &windowId, KWin::SurfaceItem *surface);
     void forgetWindow(const QUuid &id);
     void activateWindow(KWin::Window *window);
+    void handleColorSchemeChanged(KWin::Window *window);
     void handleWindowStateChanged(KWin::Window *window);
     void handleWorkspaceVisibilityChanged();
     void handleSurfaceDamage(const QUuid &windowId, KWin::SurfaceItem *surface);
@@ -62,6 +63,8 @@ private:
     bool beginReadback(KWin::Window *window);
     std::optional<QRect> sampleGeometry(KWin::Window *window) const;
     void applyColor(KWin::Window *window, const QColor &color);
+    void recordCaptureFailure(KWin::Window *window, const char *reason);
+    void recordCaptureSuccess();
     QString palettePath(KWin::Window *window) const;
     void writePalette(const QString &path, const QColor &active) const;
     bool eligible(KWin::Window *window) const;
@@ -86,6 +89,8 @@ private:
     qsizetype m_readbackBytes = 0;
     QSize m_readbackSize;
     qint64 m_lastCaptureAt = -1;
+    qint64 m_lastCaptureFailureLogAt = -1;
+    int m_consecutiveCaptureFailures = 0;
 
     int m_sampleWidth = 768;
     int m_sampleHeight = 3;
@@ -96,6 +101,7 @@ private:
     int m_globalMinimumInterval = 50;
     bool m_liveUpdates = true;
     bool m_backgroundUpdates = true;
+    bool m_shuttingDown = false;
 };
 
 }

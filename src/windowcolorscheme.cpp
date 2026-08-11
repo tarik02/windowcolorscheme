@@ -138,6 +138,7 @@ Plugin::Plugin()
 
 Plugin::~Plugin()
 {
+    m_shuttingDown = true;
     for (auto iterator = m_coloredWindows.cbegin(); iterator != m_coloredWindows.cend(); ++iterator) {
         KWin::Window *window = iterator.value();
         const QString palette = m_palettePaths.value(iterator.key());
@@ -244,6 +245,9 @@ void Plugin::trackWindow(KWin::Window *window)
     connect(window, &KWin::Window::desktopsChanged, this, stateChanged);
     connect(window, &KWin::Window::activitiesChanged, this, stateChanged);
     connect(window, &KWin::Window::decorationChanged, this, stateChanged);
+    connect(window, &KWin::Window::colorSchemeChanged, this, [this, window] {
+        handleColorSchemeChanged(window);
+    });
     if (windowItem) {
         connect(windowItem, &KWin::Item::visibleChanged, this, stateChanged);
     }
@@ -320,6 +324,25 @@ void Plugin::activateWindow(KWin::Window *window)
     trackWindow(window);
     requestWindow(window, m_activationDelay, true);
     armScheduler();
+}
+
+void Plugin::handleColorSchemeChanged(KWin::Window *window)
+{
+    if (m_shuttingDown || !window) {
+        return;
+    }
+
+    const QUuid id = window->internalId();
+    const QString path = m_palettePaths.value(id);
+    if (path.isEmpty() || window->colorScheme() == path) {
+        return;
+    }
+
+    const QString underlyingScheme = window->colorScheme();
+    m_originalSchemes.insert(id, underlyingScheme);
+    qCInfo(WINDOWCOLORSCHEME) << "reapplying palette for" << window->resourceClass()
+                              << "after color scheme changed to" << underlyingScheme;
+    window->setColorScheme(path);
 }
 
 void Plugin::handleWindowStateChanged(KWin::Window *window)
@@ -511,6 +534,7 @@ void Plugin::processCompositorFrame()
 bool Plugin::beginReadback(KWin::Window *window)
 {
     if (!m_scene || !m_scene->openglContext()) {
+        recordCaptureFailure(window, "OpenGL context is unavailable");
         return false;
     }
 
@@ -522,13 +546,13 @@ bool Plugin::beginReadback(KWin::Window *window)
 
     auto texture = KWin::GLTexture::allocate(GL_RGBA8, sampleGeometry.size());
     if (!texture) {
-        qCWarning(WINDOWCOLORSCHEME) << "failed to allocate sample texture";
+        recordCaptureFailure(window, "sample texture allocation failed");
         return false;
     }
 
     KWin::GLFramebuffer framebuffer(texture.get());
     if (!framebuffer.valid()) {
-        qCWarning(WINDOWCOLORSCHEME) << "failed to allocate sample framebuffer";
+        recordCaptureFailure(window, "sample framebuffer allocation failed");
         return false;
     }
 
@@ -537,6 +561,7 @@ bool Plugin::beginReadback(KWin::Window *window)
     auto *renderer = m_scene->renderer();
     auto *windowItem = window->windowItem();
     if (!renderer || !windowItem) {
+        recordCaptureFailure(window, "renderer or window item is unavailable");
         return false;
     }
 
@@ -573,7 +598,7 @@ bool Plugin::beginReadback(KWin::Window *window)
     m_readbackFence = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     glFlush();
     if (!m_readbackFence) {
-        qCWarning(WINDOWCOLORSCHEME) << "failed to create sample readback fence";
+        recordCaptureFailure(window, "sample readback fence creation failed");
         m_readbackBytes = 0;
         m_readbackSize = {};
         m_readbackWindow = nullptr;
@@ -617,7 +642,7 @@ bool Plugin::finishReadback()
     m_readbackFence = nullptr;
 
     if (status == GL_WAIT_FAILED) {
-        qCWarning(WINDOWCOLORSCHEME) << "sample readback fence failed";
+        recordCaptureFailure(m_readbackWindow, "sample readback fence wait failed");
         m_readbackWindow = nullptr;
         return true;
     }
@@ -626,7 +651,7 @@ bool Plugin::finishReadback()
     const auto *pixels = static_cast<const unsigned char *>(
         glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, m_readbackBytes, GL_MAP_READ_BIT));
     if (!pixels) {
-        qCWarning(WINDOWCOLORSCHEME) << "failed to map sample readback";
+        recordCaptureFailure(m_readbackWindow, "sample readback mapping failed");
         glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
         m_readbackWindow = nullptr;
         return true;
@@ -639,8 +664,43 @@ bool Plugin::finishReadback()
     if (m_readbackWindow && color.isValid()) {
         applyColor(m_readbackWindow, color);
     }
+    recordCaptureSuccess();
     m_readbackWindow = nullptr;
     return true;
+}
+
+void Plugin::recordCaptureFailure(KWin::Window *window, const char *reason)
+{
+    ++m_consecutiveCaptureFailures;
+    const qint64 now = m_clock.elapsed();
+    if (m_consecutiveCaptureFailures > 1
+        && m_lastCaptureFailureLogAt >= 0
+        && now - m_lastCaptureFailureLogAt < 10000) {
+        return;
+    }
+
+    m_lastCaptureFailureLogAt = now;
+    if (window) {
+        qCWarning(WINDOWCOLORSCHEME) << "capture failed for" << window->resourceClass()
+                                     << reason << "after" << m_consecutiveCaptureFailures
+                                     << "consecutive failure(s)";
+    } else {
+        qCWarning(WINDOWCOLORSCHEME) << "capture failed for an unavailable window"
+                                     << reason << "after" << m_consecutiveCaptureFailures
+                                     << "consecutive failure(s)";
+    }
+}
+
+void Plugin::recordCaptureSuccess()
+{
+    if (m_consecutiveCaptureFailures == 0) {
+        return;
+    }
+
+    qCInfo(WINDOWCOLORSCHEME) << "capture recovered after"
+                              << m_consecutiveCaptureFailures << "failure(s)";
+    m_consecutiveCaptureFailures = 0;
+    m_lastCaptureFailureLogAt = -1;
 }
 
 QString Plugin::palettePath(KWin::Window *window) const
