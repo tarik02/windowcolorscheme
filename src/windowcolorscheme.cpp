@@ -15,8 +15,10 @@
 #include "scene/itemrenderer.h"
 #include "scene/shadowitem.h"
 #include "scene/surfaceitem.h"
+#include "scene/surfaceitem_wayland.h"
 #include "scene/windowitem.h"
 #include "scene/workspacescene.h"
+#include "wayland/surface.h"
 #include "window.h"
 #include "workspace.h"
 
@@ -31,6 +33,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <type_traits>
 #include <utility>
 
 Q_LOGGING_CATEGORY(WINDOWCOLORSCHEME, "kwin_plugin_windowcolorscheme")
@@ -50,6 +53,53 @@ KWin::WorkspaceScene *workspaceScene()
     auto *compositor = KWin::Compositor::self();
     return compositor ? compositor->scene() : nullptr;
 #endif
+}
+
+KWin::ItemRenderer *itemRenderer(const KWin::WorkspaceScene *scene)
+{
+#ifdef WCS_RENDERER_PER_DEVICE
+    // KWin makes the context of the primary device current before preFrameRender.
+    const auto *compositor = KWin::Compositor::self();
+    auto *device = compositor ? compositor->primaryDevice() : nullptr;
+    return device ? scene->renderer(device) : nullptr;
+#else
+    return scene->renderer();
+#endif
+}
+
+KWin::EglContext *openglContext(const KWin::WorkspaceScene *scene)
+{
+#ifdef WCS_RENDERER_PER_DEVICE
+    const auto *renderer = itemRenderer(scene);
+    return renderer ? renderer->context() : nullptr;
+#else
+    return scene->openglContext();
+#endif
+}
+
+// What the last frame of the surface changed, in buffer coordinates.
+KWin::Region lastDamage(const KWin::SurfaceItem *surface)
+{
+#ifdef WCS_RENDERER_PER_DEVICE
+    if (const auto *item = qobject_cast<const KWin::SurfaceItemWayland *>(surface); item && item->surface()) {
+        return item->surface()->bufferDamage();
+    }
+    return KWin::Rect(QPoint(), surface->bufferSize());
+#else
+    return surface->damage();
+#endif
+}
+
+// Rendering calls report failure since KWin 6.8, and returned nothing before.
+template<typename Call>
+bool succeeds(Call &&call)
+{
+    if constexpr (std::is_void_v<std::invoke_result_t<Call>>) {
+        call();
+        return true;
+    } else {
+        return call();
+    }
 }
 
 QString paletteLinkPath()
@@ -383,7 +433,7 @@ void Plugin::handleSurfaceDamage(const QUuid &windowId, KWin::SurfaceItem *surfa
         return;
     }
     const KWin::RectF localDamage(
-        surface->mapFromBuffer(surface->damage()).boundingRect());
+        surface->mapFromBuffer(lastDamage(surface)).boundingRect());
     const KWin::RectF sceneDamage = surface->mapToScene(localDamage);
     if (!sceneDamage.intersects(KWin::RectF(*geometry))) {
         return;
@@ -533,7 +583,7 @@ void Plugin::processCompositorFrame()
 
 bool Plugin::beginReadback(KWin::Window *window)
 {
-    if (!m_scene || !m_scene->openglContext()) {
+    if (!m_scene || !openglContext(m_scene)) {
         recordCaptureFailure(window, "OpenGL context is unavailable");
         return false;
     }
@@ -558,27 +608,38 @@ bool Plugin::beginReadback(KWin::Window *window)
 
     KWin::RenderTarget renderTarget(&framebuffer);
     KWin::RenderViewport viewport(sampleGeometry, 1.0, renderTarget, QPoint());
-    auto *renderer = m_scene->renderer();
+    auto *renderer = itemRenderer(m_scene);
     auto *windowItem = window->windowItem();
     if (!renderer || !windowItem) {
         recordCaptureFailure(window, "renderer or window item is unavailable");
         return false;
     }
 
-    renderer->beginFrame(renderTarget, viewport);
+    if (!succeeds([&] {
+            return renderer->beginFrame(renderTarget, viewport);
+        })) {
+        recordCaptureFailure(window, "sample frame could not be started");
+        return false;
+    }
     glClearColor(0.0, 0.0, 0.0, 0.0);
     glClear(GL_COLOR_BUFFER_BIT);
-    renderer->renderItem(
-        renderTarget,
-        viewport,
-        windowItem,
-        KWin::Scene::PAINT_WINDOW_TRANSFORMED,
-        KWin::Region::infinite(),
-        KWin::WindowPaintData{},
-        [windowItem](KWin::Item *item) {
-            return item == windowItem->decorationItem() || item == windowItem->shadowItem();
-        },
-        {});
+    const bool rendered = succeeds([&] {
+        return renderer->renderItem(
+            renderTarget,
+            viewport,
+            windowItem,
+            KWin::Scene::PAINT_WINDOW_TRANSFORMED,
+            KWin::Region::infinite(),
+            KWin::WindowPaintData{},
+            [windowItem](KWin::Item *item) {
+                return item == windowItem->decorationItem() || item == windowItem->shadowItem();
+            },
+            {});
+    });
+    if (!rendered) {
+        recordCaptureFailure(window, "window could not be rendered");
+        return false;
+    }
     renderer->endFrame();
 
     const int width = sampleGeometry.width();
@@ -803,7 +864,7 @@ void Plugin::writePalette(const QString &path, const QColor &active) const
 
 void Plugin::releaseGlResources()
 {
-    auto *context = m_scene ? m_scene->openglContext() : nullptr;
+    auto *context = m_scene ? openglContext(m_scene) : nullptr;
     if (!context || !context->makeCurrent()) {
         // If the scene or its context has already gone away, the context owns
         // and will release these objects. Calling GL without it would be unsafe.
