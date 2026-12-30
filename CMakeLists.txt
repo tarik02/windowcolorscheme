@@ -29,6 +29,9 @@ target_compile_features(windowcolorscheme PRIVATE cxx_std_20)
 if(KWin_VERSION VERSION_GREATER_EQUAL "6.7.0")
     target_compile_definitions(windowcolorscheme PRIVATE WCS_SCENE_OWNED_BY_APPLICATION=1)
 endif()
+if(KWin_VERSION VERSION_GREATER_EQUAL "6.8.0")
+    target_compile_definitions(windowcolorscheme PRIVATE WCS_RENDERER_PER_DEVICE=1)
+endif()
 target_link_libraries(windowcolorscheme PRIVATE
     KWin::kwin
     KF6::ConfigCore
